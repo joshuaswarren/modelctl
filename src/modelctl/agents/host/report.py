@@ -237,7 +237,8 @@ class EventStore:
         # Seed the fresh current file with the recent window so the report's
         # event continuity survives the rotation, then archive the full file.
         # The seed stops at half the cap so the fresh file starts below the
-        # rotation threshold even when a full window would exceed it.
+        # rotation threshold even when a full window would exceed it, and it
+        # lands through a temp file so the current path is never partial.
         seed_budget = max(0, self.file_cap_bytes // 2)
         seed: list[bytes] = []
         seed_size = 0
@@ -248,17 +249,28 @@ class EventStore:
             seed.append(encoded)
             seed_size += len(encoded)
         os.replace(self.path, self.path.with_name(self.path.name + ".1"))
+        self._fsync_directory()
         if seed:
-            with self.path.open("wb") as handle:
-                for encoded in reversed(seed):
-                    handle.write(encoded)
-                handle.flush()
-                os.fsync(handle.fileno())
-            directory_descriptor = os.open(self.path.parent, os.O_DIRECTORY)
+            descriptor, temporary_name = tempfile.mkstemp(prefix=f".{self.path.name}.", dir=self.path.parent)
+            temporary_path = Path(temporary_name)
             try:
-                os.fsync(directory_descriptor)
-            finally:
-                os.close(directory_descriptor)
+                with os.fdopen(descriptor, "wb") as handle:
+                    for encoded in reversed(seed):
+                        handle.write(encoded)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, self.path)
+            except BaseException:
+                temporary_path.unlink(missing_ok=True)
+                raise
+            self._fsync_directory()
+
+    def _fsync_directory(self) -> None:
+        directory_descriptor = os.open(self.path.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(directory_descriptor)
+        finally:
+            os.close(directory_descriptor)
 
 
 @dataclass
