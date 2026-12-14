@@ -5,6 +5,7 @@ import json
 import os
 import tempfile
 import time
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -168,19 +169,46 @@ def _atomic_json_write(path: Path, value: object) -> None:
 
 
 class EventStore:
-    """Append durable JSONL events for local failures and state changes."""
+    """Append durable JSONL events for local failures and state changes.
 
-    def __init__(self, path: Path) -> None:
+    The file is read back through a bounded tail and rotated at a size cap:
+    a host whose controller is unreachable appends an event every cycle, so
+    an unbounded store would grow the signed report (and its CPU cost)
+    forever.
+    """
+
+    def __init__(
+        self,
+        path: Path,
+        *,
+        report_window: int = 50,
+        file_cap_bytes: int = 10 * 1024 * 1024,
+    ) -> None:
+        if report_window < 1:
+            raise ValueError("report_window must be positive")
+        if file_cap_bytes < 1:
+            raise ValueError("file_cap_bytes must be positive")
         self.path = path
+        self.report_window = report_window
+        self.file_cap_bytes = file_cap_bytes
 
     def events(self) -> list[Event]:
         if not self.path.exists():
             return []
+        tail: deque[bytes] = deque(maxlen=self.report_window)
+        with self.path.open("rb") as handle:
+            for line in handle:
+                tail.append(line)
         result: list[Event] = []
-        for line in self.path.read_text(encoding="utf-8").splitlines():
-            if line.strip():
-                result.append(Event.model_validate(json.loads(line)))
-        return result
+        for line in tail:
+            if not line.strip():
+                continue
+            try:
+                result.append(Event.model_validate(json.loads(line.decode("utf-8"))))
+            except (UnicodeDecodeError, json.JSONDecodeError, ValueError, TypeError):
+                # A torn or foreign trailing line must not break the report.
+                continue
+        return result[-self.report_window:]
 
     def append(self, event: Event) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
@@ -189,6 +217,11 @@ class EventStore:
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
+        if self.path.stat().st_size > self.file_cap_bytes:
+            self._rotate()
+
+    def _rotate(self) -> None:
+        os.replace(self.path, self.path.with_name(self.path.name + ".1"))
 
 
 @dataclass

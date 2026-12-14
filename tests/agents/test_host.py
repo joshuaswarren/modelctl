@@ -16,6 +16,7 @@ from modelctl.agents.host.collect_llamacpp import LlamaCppCollector
 from modelctl.agents.host.collect_ollama import OllamaCollector
 from modelctl.agents.host.collect_omlx import OmlxCollector
 from modelctl.agents.host.report import (
+    EventStore,
     HostAgent,
     HostConfig,
     HttpResponse,
@@ -25,7 +26,7 @@ from modelctl.agents.host.report import (
 )
 from modelctl.agents.host.transport import UrllibTransport, build_mtls_context
 from modelctl.domain.engine import EngineHealth
-from modelctl.domain.events import EventSeverity
+from modelctl.domain.events import Event, EventSeverity
 from modelctl.policy.signing import PolicySigner
 from modelctl.policy.verify import PolicyVerifier
 
@@ -135,6 +136,93 @@ def test_maintenance_state_is_atomic_and_draining_survives_controller_loss(tmp_p
     )
     report = agent.collect_report()
     assert report.engines[0].state is MaintenanceState.DRAINING
+
+
+def test_event_store_reads_a_bounded_tail(tmp_path: Path) -> None:
+    store = EventStore(tmp_path / "events.jsonl", report_window=5)
+    for index in range(40):
+        store.append(
+            Event(
+                id=f"host-{index:04d}",
+                time=datetime.now(UTC),
+                subsystem="host-agent",
+                severity=EventSeverity.ERROR,
+                subject="collector-failed",
+                detail={"index": index},
+            )
+        )
+    events = store.events()
+    assert len(events) == 5
+    assert [event.detail["index"] for event in events] == [35, 36, 37, 38, 39]
+
+
+def test_event_store_rotates_at_the_size_cap(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    rotated = tmp_path / "events.jsonl.1"
+    # Degenerate cap below one event size: every append rotates immediately.
+    store = EventStore(path, file_cap_bytes=1)
+    store.append(
+        Event(
+            id="host-0001",
+            time=datetime.now(UTC),
+            subsystem="host-agent",
+            severity=EventSeverity.ERROR,
+            subject="collector-failed",
+            detail={},
+        )
+    )
+    assert rotated.exists()
+    assert not path.exists()
+    store.append(
+        Event(
+            id="host-0002",
+            time=datetime.now(UTC),
+            subsystem="host-agent",
+            severity=EventSeverity.ERROR,
+            subject="collector-failed",
+            detail={},
+        )
+    )
+    assert json.loads(rotated.read_text(encoding="utf-8"))["id"] == "host-0002"
+    assert store.events() == []
+
+    # Realistic cap: events accumulate in the current file until one append
+    # crosses the cap, then the whole file rotates to .1.
+    store = EventStore(path, file_cap_bytes=4096)
+    for index in range(50):
+        store.append(
+            Event(
+                id=f"host-{index:04d}",
+                time=datetime.now(UTC),
+                subsystem="host-agent",
+                severity=EventSeverity.ERROR,
+                subject="collector-failed",
+                detail={},
+            )
+        )
+    assert rotated.exists()
+    assert path.stat().st_size < 4096
+    first_rotated_line = json.loads(rotated.read_text(encoding="utf-8").splitlines()[0])
+    assert first_rotated_line["id"] == "host-0000"
+
+
+def test_event_store_tolerates_a_torn_tail_line(tmp_path: Path) -> None:
+    path = tmp_path / "events.jsonl"
+    store = EventStore(path, report_window=5)
+    store.append(
+        Event(
+            id="host-0001",
+            time=datetime.now(UTC),
+            subsystem="host-agent",
+            severity=EventSeverity.ERROR,
+            subject="collector-failed",
+            detail={},
+        )
+    )
+    with path.open("ab") as handle:
+        handle.write(b'{"id": "host-torn", "time": "2026-12-13T00:00\n')
+    events = store.events()
+    assert [event.id for event in events] == ["host-0001"]
 
 
 def test_failed_collection_is_stale_and_writes_durable_event(tmp_path: Path) -> None:
