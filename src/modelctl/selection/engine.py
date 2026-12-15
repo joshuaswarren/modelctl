@@ -30,6 +30,8 @@ class SelectionCandidate(Candidate):
     # False for a plan with no usage API: the candidate is admitted on promotion alone
     # (like a strict-local one) instead of being excluded as "unknown" forever.
     observable: bool = True
+    # Retry-only routes must pass the same live checks as a primary, but cannot become one.
+    fallback_only: bool = Field(default=False, alias="fallbackOnly")
 
     @field_validator("qualification_expires_at")
     @classmethod
@@ -286,22 +288,19 @@ def select_models(request: SelectionRequest) -> SelectionPlan:
         ordered, failures = _evaluate_role(
             role, catalog, promoted, runway_index, policy, request.now
         )
-        eligible_ids = [candidate.id for candidate in ordered]
+        eligible_retries = {candidate.id for candidate in ordered if candidate.fallback_only}
         previous = model_roles.get(role_name)
-        # Each role's list order is its rung order, so the first eligible candidate always wins
-        # and a recovered primary reclaims the role on the next run.
-        selected = eligible_ids[0] if eligible_ids else None
+        # A recovered primary reclaims its role even when a retry-only route ranks first.
+        selected = next((candidate.id for candidate in ordered if not candidate.fallback_only), None)
         if selected is None:
-            reason = "; ".join(failures) or "no eligible candidates"
+            reason = "; ".join(failures) or "no eligible primary candidates"
         elif selected == previous:
             reason = "incumbent"
         else:
             prefix = "; ".join(failures)
             reason = f"{prefix}; selected {selected}" if prefix else f"selected {selected}"
-        # Chain the policy's full rung order after the primary. Quota gating picks the
-        # primary only; omp's own fallback walk skips a limited provider per request, so a
-        # hot meter this cycle must not empty the chain. A blocked role keeps its primary
-        # but still gets the full chain behind it.
+        # OMP skips limited providers at request time. Only explicit retry-only routes
+        # require live eligibility to appear in the chain, even when the role is blocked.
         admitted = role.admitted_modes()
         primary = selected if selected is not None else previous
         if primary is not None:
@@ -310,6 +309,7 @@ def select_models(request: SelectionRequest) -> SelectionPlan:
                 if ref != primary and ref in promoted and ref in catalog
                 and catalog[ref].available and catalog[ref].mode in admitted
                 and _chainable(catalog[ref], runway_index)
+                and (not catalog[ref].fallback_only or ref in eligible_retries)
             ]
         if selected is None:
             blocked_roles.append(role_name)
