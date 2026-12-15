@@ -353,6 +353,32 @@ class TestStrictLocal:
 
 
 class TestSelectionOrder:
+    @pytest.mark.parametrize("used,fresh,expected", [
+        (900, NOW, ["beta"]),
+        (901, NOW, []),
+        (0, NOW - timedelta(hours=2), []),
+        (None, NOW, []),
+    ])
+    def test_fallback_only_requires_eligibility_and_never_wins(
+        self, used: int | None, fresh: datetime, expected: list[str],
+    ) -> None:
+        policy = section(
+            candidates=[candidate("alpha"), {**candidate("beta"), "fallbackOnly": True}],
+            promotions=[promotion("alpha"), promotion("beta")],
+            roles={"plan": {"workloadClass": "plan", "candidates": ["beta", "alpha"]}},
+        )
+        plan = select_models(request(policy, estimates(estimate("zai", "main", used=used, fresh=fresh)),
+                                     roles={"plan": "alpha"}))
+        assert plan.model_roles["plan"] == "alpha"
+        assert plan.fallback_chains["plan"] == expected
+
+    def test_only_retry_candidate_cannot_unblock_role(self) -> None:
+        policy = section(candidates=[{**candidate("alpha"), "fallbackOnly": True}])
+        plan = select_models(request(policy, estimates(estimate("zai", "main")), roles={"plan": "current"}))
+        assert plan.blocked_roles == ["plan"]
+        assert plan.model_roles["plan"] == "current"
+        assert plan.fallback_chains["plan"] == ["alpha"]
+
     def test_recovered_primary_reclaims_role_from_fallback(self) -> None:
         req = request(
             section(
